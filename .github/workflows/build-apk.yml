@@ -7,6 +7,10 @@ on:
   push:
   workflow_dispatch:
 
+# нужно, чтобы при ошибке сохранить журнал в ветку build-log
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -35,16 +39,81 @@ jobs:
           python -m pip install --upgrade pip
           pip install "buildozer==1.5.0" "cython==0.29.36" setuptools
 
+      # Штатный pygame 2.1.0 не собирается с Python 3.11 — подставляем исправленный рецепт 2.1.3
+      - name: Исправленный рецепт pygame
+        run: |
+          if [ ! -f p4a-recipes/pygame/__init__.py ]; then
+            mkdir -p p4a-recipes/pygame
+            cat > p4a-recipes/pygame/__init__.py <<'RECIPE'
+          """pygame 2.1.3 для Android.
+
+          Штатный рецепт python-for-android собирает pygame 2.1.0, который не компилируется с Python 3.11
+          (нет longintrepr.h). В 2.1.3 это исправлено, но в списке файлов для Android забыты
+          simd_blitters_*.c: без них приложение падает при запуске.
+          """
+          from os.path import join
+
+          from pythonforandroid.recipes.pygame import Pygame2Recipe
+
+          MISSING = " src_c/simd_blitters_sse2.c src_c/simd_blitters_avx2.c"
+          ANCHOR = "surface src_c/surface.c src_c/alphablit.c src_c/surface_fill.c"
+
+
+          class PygameFixedRecipe(Pygame2Recipe):
+              version = "2.1.3"
+              name = "pygame"
+
+              def prebuild_arch(self, arch):
+                  path = join(self.get_build_dir(arch.arch), "buildconfig", "Setup.Android.SDL2.in")
+                  with open(path) as f:
+                      text = f.read()
+                  if MISSING not in text:
+                      if ANCHOR not in text:
+                          raise RuntimeError("pygame: не найдена строка surface в Setup.Android.SDL2.in")
+                      with open(path, "w") as f:
+                          f.write(text.replace(ANCHOR, ANCHOR + MISSING))
+                  super().prebuild_arch(arch)
+
+              def get_recipe_env(self, arch):
+                  env = super().get_recipe_env(arch)
+                  # иначе setup.py видит процессор сервера (x86) и добавляет компилятору для ARM флаг -mavx2
+                  env["MAC_ARCH"] = "arm64"
+                  return env
+
+
+          recipe = PygameFixedRecipe()
+          RECIPE
+          fi
+          grep -q '^p4a.local_recipes' buildozer.spec || \
+            sed -i 's|^p4a.bootstrap.*|&\np4a.local_recipes = ./p4a-recipes|' buildozer.spec
+          grep '^p4a' buildozer.spec
+
       - name: Кэш Android SDK/NDK и сборки
         uses: actions/cache@v4
         with:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-${{ runner.os }}-${{ hashFiles('buildozer.spec', 'p4a-recipes/**') }}
 
       - name: Сборка APK
-        run: yes | buildozer -v android debug
+        run: |
+          set +e
+          yes | buildozer -v android debug 2>&1 | tee build.log
+          exit ${PIPESTATUS[1]}
+
+      - name: Сохранить журнал ошибки
+        if: failure()
+        run: |
+          [ -f build.log ] || exit 0
+          mkdir -p /tmp/log
+          sed 's/\x1b\[[0-9;]*m//g' build.log | tail -n 6000 > /tmp/log/build.log
+          { echo '### Конец журнала'; echo '```'; tail -n 80 /tmp/log/build.log | cut -c1-400; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          cd /tmp/log
+          git init -q -b build-log
+          git add build.log
+          git -c user.name=build -c user.email=build@localhost commit -q -m "Журнал сборки"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" build-log
 
       - name: Загрузить APK
         uses: actions/upload-artifact@v4
